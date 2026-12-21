@@ -57,7 +57,7 @@ jobs:
             msg=$(printf '%s' "$res" | grep -E '"(code|message)"' | tr -s ' ' | tr '\n' ' ')
             echo "$CFG: $msg"
             # try 4/24 first, then 2/12 in the same round; whichever Oracle accepts first wins
-            if printf '%s' "$res" | grep -qE 'LimitExceeded|QuotaExceeded|capacity|TooManyRequests'; then continue; fi
+            if printf '%s' "$res" | grep -qE 'capacity|TooManyRequests'; then continue; fi
             echo "::error::unexpected error: $msg"; exit 1
           done
           sleep 60
