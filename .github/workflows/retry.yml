@@ -1,0 +1,65 @@
+name: retry-oracle-a1
+# Triggered every 5 minutes (workflow_dispatch from cron-job.org); each run loops 1 attempt per minute for ~25 min (runs queue, one at a time), until a VM is created: try the Always Free A1 VM "biblica"
+# as 4 OCPU / 24 GB, then 2 OCPU / 12 GB in the same round, in ap-singapore-1; first one Oracle accepts wins. On success: open an issue and disable this workflow.
+on:
+  schedule:
+    - cron: "7,37 * * * *"
+  workflow_dispatch:
+concurrency: { group: retry, cancel-in-progress: false }
+permissions: { actions: write, issues: write, contents: read }
+jobs:
+  launch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      # No third-party actions; secrets live only in the launch step's env (pinned oci-cli from PyPI).
+      - run: pipx install oci-cli==3.99.0 >/dev/null 2>&1
+      - name: launch
+        env:
+          OCI_CLI_USER: ${{ secrets.OCI_USER }}
+          OCI_CLI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
+          OCI_CLI_TENANCY: ${{ secrets.OCI_TENANCY }}
+          OCI_CLI_REGION: ap-singapore-1
+          OCI_CLI_KEY_CONTENT: ${{ secrets.OCI_KEY }}
+          SUBNET: ${{ secrets.OCI_SUBNET }}
+          IMAGE: ${{ secrets.OCI_IMAGE }}
+          SSH_PUBKEY: ${{ secrets.SSH_PUBKEY }}
+          AD: "dDvd:AP-SINGAPORE-1-AD-1"
+          SUPPRESS_LABEL_WARNING: "True"
+          PYTHONWARNINGS: ignore
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -u
+          if [ -z "$OCI_CLI_KEY_CONTENT" ]; then echo "::notice::secrets not set yet"; exit 0; fi
+          T="$OCI_CLI_TENANCY"
+          have=$(oci --no-retry compute instance list -c "$T" --display-name biblica \
+            --query 'data[?"lifecycle-state"!=`TERMINATED`].id' --raw-output 2>/dev/null || true)
+          if [ -n "$have" ] && [ "$have" != "[]" ]; then
+            echo "instance already exists"; gh workflow disable retry-oracle-a1 -R "$GITHUB_REPOSITORY"; exit 0
+          fi
+          printf '%s\n' "$SSH_PUBKEY" > key.pub
+          END=$((SECONDS+1500)); n=0
+          while [ $SECONDS -lt $END ]; do
+          n=$((n+1)); echo "== attempt $n $(date -u +%T)"
+          for CFG in '{"ocpus":4,"memoryInGBs":24}' '{"ocpus":2,"memoryInGBs":12}'; do
+            res=$(oci --no-retry compute instance launch -c "$T" --availability-domain "$AD" \
+              --shape VM.Standard.A1.Flex --shape-config "$CFG" --image-id "$IMAGE" \
+              --subnet-id "$SUBNET" --assign-public-ip true --display-name biblica \
+              --boot-volume-size-in-gbs 100 --ssh-authorized-keys-file key.pub 2>&1 || true)
+            if printf '%s' "$res" | grep -q '"lifecycle-state"'; then
+              id=$(printf '%s' "$res" | grep -m1 '"id": "ocid1.instance' | cut -d'"' -f4)
+              echo "LAUNCHED $CFG "
+              gh issue create -R "$GITHUB_REPOSITORY" --title "Oracle VM biblica created ($CFG)" \
+                --body "shape config \`$CFG\`, $(date -u '+%F %T') UTC. The workflow disabled itself."
+              gh workflow disable retry-oracle-a1 -R "$GITHUB_REPOSITORY"
+              exit 0
+            fi
+            msg=$(printf '%s' "$res" | grep -E '"(code|message)"' | tr -s ' ' | tr '\n' ' ')
+            echo "$CFG: $msg"
+            # try 4/24 first, then 2/12 in the same round; whichever Oracle accepts first wins
+            if printf '%s' "$res" | grep -qE 'LimitExceeded|QuotaExceeded|capacity|TooManyRequests'; then continue; fi
+            echo "::error::unexpected error: $msg"; exit 1
+          done
+          sleep 60
+          done
+          echo "loop ended, next run continues"
