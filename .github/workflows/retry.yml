@@ -1,5 +1,5 @@
 name: retry-oracle-a1
-# Triggered every 5 minutes (workflow_dispatch from cron-job.org); each run makes 1 attempt per minute for ~25 min (runs queue, one at a time).
+# Each run makes 1 attempt per minute for ~25 min, then queues the next run; the schedule restarts the chain if it breaks. To stop: disable the workflow.
 # Resizes the existing VM "biblica" in place from 2 OCPU / 12 GB to 4 OCPU / 24 GB (reboots it on success). It never launches a second VM.
 # On success: open an issue and disable this workflow.
 on:
@@ -56,4 +56,4 @@ jobs:
             if printf '%s' "$res" | grep -qiE 'capacity|TooManyRequests'; then sleep 60; continue; fi
             echo "::error::unexpected error: $msg"; exit 1
           done
-          echo "loop ended, next run continues"
+          gh workflow run retry-oracle-a1 -R "$GITHUB_REPOSITORY" && echo "loop ended, next run queued"

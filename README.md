@@ -8,5 +8,5 @@ On success it opens an issue here and disables itself.
 - Cost: Oracle's docs give 2 OCPU / 12 GB as Always Free; usage above it may be billed on
   Pay As You Go. Watch the first invoice and set a budget alert.
   https://docs.oracle.com/en-us/iaas/Content/FreeTier/freetier_topic-Always_Free_Resources.htm
-- Schedule: cron-job.org triggers every 5 minutes; each run loops one attempt per minute for 25 minutes (runs queue, one at a time).
+- Schedule: each run makes one attempt per minute for 25 minutes, then queues the next run; a half-hourly schedule restarts the chain if it breaks. Disable the workflow to stop.
 - Secrets needed: OCI_USER, OCI_FINGERPRINT, OCI_TENANCY, OCI_KEY.
