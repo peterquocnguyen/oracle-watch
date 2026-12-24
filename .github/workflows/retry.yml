@@ -53,7 +53,7 @@ jobs:
             fi
             msg=$(printf '%s' "$res" | grep -E '"(code|message)"' | tr -s ' ' | tr '\n' ' ')
             echo "$TARGET: $msg"
-            if printf '%s' "$res" | grep -qiE 'capacity|TooManyRequests'; then sleep 60; continue; fi
+            if printf '%s' "$res" | grep -qE 'Out of host capacity|TooManyRequests'; then sleep 60; continue; fi
             echo "::error::unexpected error: $msg"; exit 1
           done
           gh workflow run retry-oracle-a1 -R "$GITHUB_REPOSITORY" && echo "loop ended, next run queued"
