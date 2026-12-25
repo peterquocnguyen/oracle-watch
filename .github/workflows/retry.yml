@@ -11,7 +11,7 @@ permissions: { actions: write, issues: write, contents: read }
 jobs:
   launch:
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 70
     steps:
       # No third-party actions; secrets live only in the launch step's env (pinned oci-cli from PyPI).
       - run: pipx install oci-cli==3.99.0 >/dev/null 2>&1
@@ -29,7 +29,7 @@ jobs:
           set -u
           if [ -z "$OCI_CLI_KEY_CONTENT" ]; then echo "::notice::secrets not set yet"; exit 0; fi
           T="$OCI_CLI_TENANCY"
-          TARGET='{"ocpus":4,"memoryInGBs":24}'
+          TARGET='{"ocpus":4,"memoryInGBs":24}'; OLD='{"ocpus":2,"memoryInGBs":12}'
           have=$(oci --no-retry compute instance list -c "$T" --display-name biblica --lifecycle-state RUNNING \
             --query 'data[0].id' --raw-output 2>/dev/null || true)
           case "$have" in ocid1.instance.*) echo "::add-mask::$have" ;; *) echo "::error::running VM biblica not found; nothing launched"; exit 1 ;; esac
@@ -40,6 +40,31 @@ jobs:
               --body "Resized in place, $(date -u '+%F %T') UTC. The workflow disabled itself."
             gh workflow disable retry-oracle-a1 -R "$GITHUB_REPOSITORY"; exit 0
           }
+          state() { oci --no-retry compute instance get --instance-id "$have" --query 'data."lifecycle-state"' --raw-output 2>/dev/null || true; }
+          # Stop everything and leave a visible trace: issue, workflow off, red run.
+          give_up() {
+            gh issue create -R "$GITHUB_REPOSITORY" --title "Oracle VM biblica needs attention after a resize" --body "$1 $(date -u '+%F %T') UTC. The workflow disabled itself."
+            gh workflow disable retry-oracle-a1 -R "$GITHUB_REPOSITORY"; echo "::error::$1"; exit 1
+          }
+          # After an accepted resize. An empty answer from Oracle means "unknown", never "down".
+          # The bot may resize but not start the VM; starting it is done elsewhere (see README).
+          watch_vm() {
+            ok=0; down=0
+            for _ in $(seq 60); do
+              sleep 15; st=$(state); cur=$(ocpus); echo "state=$st ocpus=$cur"
+              if [ "$st" = RUNNING ] && [ "${cur%.*}" = 4 ]; then ok=$((ok+1)); down=0; [ $ok -ge 8 ] && finish; continue; fi
+              ok=0; if [ "$st" = STOPPED ]; then down=$((down+1)); [ $down -ge 40 ] && break; else [ -n "$st" ] && down=0; fi
+            done
+            [ $down -ge 40 ] || give_up "The resize was accepted but the VM is $st with $cur OCPU after 15 minutes. Nothing was reverted."
+            echo "VM stayed STOPPED for 10 minutes: going back to $OLD"
+            for _ in $(seq 20); do
+              [ "$(state)" = RUNNING ] && give_up "The VM came back by itself before the size was reverted."
+              oci --no-retry compute instance update --instance-id "$have" --shape-config "$OLD" --force 2>&1 | grep -E '"(code|message)"' || true
+              sleep 30; cur=$(ocpus)
+              [ "${cur%.*}" = 2 ] && give_up "The VM stayed stopped after the resize and is back at 2 OCPU / 12 GB. It still has to be started."
+            done
+            give_up "The VM stayed stopped after the resize and could not be set back to 2 OCPU / 12 GB."
+          }
           cur=$(ocpus); echo "biblica has $cur OCPU, target $TARGET"
           [ "${cur%.*}" = "4" ] && finish
           END=$((SECONDS+1500)); n=0
@@ -47,9 +72,7 @@ jobs:
             n=$((n+1)); echo "== attempt $n $(date -u +%T)"
             res=$(oci --no-retry compute instance update --instance-id "$have" --shape-config "$TARGET" --force 2>&1 || true)
             if printf '%s' "$res" | grep -q '"lifecycle-state"'; then
-              echo "resize accepted, checking the new size"
-              for _ in $(seq 12); do sleep 15; cur=$(ocpus); [ "${cur%.*}" = "4" ] && finish; done
-              echo "::error::resize accepted but the VM still has $cur OCPU"; exit 1
+              echo "resize accepted, watching the VM"; watch_vm
             fi
             msg=$(printf '%s' "$res" | grep -E '"(code|message)"' | tr -s ' ' | tr '\n' ' ')
             echo "$TARGET: $msg"
