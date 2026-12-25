@@ -1,7 +1,8 @@
 name: retry-oracle-a1
-# Each run makes 1 attempt per minute for ~25 min, then queues the next run; the schedule restarts the chain if it breaks. To stop: disable the workflow.
-# Resizes the existing VM "biblica" in place from 2 OCPU / 12 GB to 4 OCPU / 24 GB (reboots it on success). It never launches a second VM.
-# On success: open an issue and disable this workflow.
+# Each run makes 1 attempt per minute for ~25 min, then queues the next run; cron-job.org and the schedule restart the chain if it breaks.
+# Asks for ONE new VM "biblica-24" (4 OCPU / 24 GB, ap-singapore-1), never a smaller one. The existing VM "biblica" is never touched.
+# At most one: every attempt first checks that biblica-24 does not exist, runs never overlap, and the Oracle quota has room for one only.
+# On success: open an issue and disable this workflow. To stop: disable the workflow.
 on:
   schedule:
     - cron: "7,37 * * * *"
@@ -11,7 +12,7 @@ permissions: { actions: write, issues: write, contents: read }
 jobs:
   launch:
     runs-on: ubuntu-latest
-    timeout-minutes: 70
+    timeout-minutes: 60
     steps:
       # No third-party actions; secrets live only in the launch step's env (pinned oci-cli from PyPI).
       - run: pipx install oci-cli==3.99.0 >/dev/null 2>&1
@@ -22,61 +23,74 @@ jobs:
           OCI_CLI_TENANCY: ${{ secrets.OCI_TENANCY }}
           OCI_CLI_REGION: ap-singapore-1
           OCI_CLI_KEY_CONTENT: ${{ secrets.OCI_KEY }}
+          SUBNET: ${{ secrets.OCI_SUBNET }}
+          IMAGE: ${{ secrets.OCI_IMAGE }}
+          SSH_PUBKEY: ${{ secrets.SSH_PUBKEY }}
+          USER_DATA: ${{ secrets.USER_DATA }}
+          PRIVATE_IP: ${{ secrets.PRIVATE_IP }}
+          AD: "dDvd:AP-SINGAPORE-1-AD-1"
           SUPPRESS_LABEL_WARNING: "True"
           PYTHONWARNINGS: ignore
           GH_TOKEN: ${{ github.token }}
         run: |
           set -u
-          if [ -z "$OCI_CLI_KEY_CONTENT" ]; then echo "::notice::secrets not set yet"; exit 0; fi
-          T="$OCI_CLI_TENANCY"
-          TARGET='{"ocpus":4,"memoryInGBs":24}'; OLD='{"ocpus":2,"memoryInGBs":12}'
-          have=$(oci --no-retry compute instance list -c "$T" --display-name biblica --lifecycle-state RUNNING \
-            --query 'data[0].id' --raw-output 2>/dev/null || true)
-          case "$have" in ocid1.instance.*) echo "::add-mask::$have" ;; *) echo "::error::running VM biblica not found; nothing launched"; exit 1 ;; esac
-          ocpus() { oci --no-retry compute instance get --instance-id "$have" --query 'data."shape-config".ocpus' --raw-output 2>/dev/null || true; }
-          finish() {
-            echo "DONE: biblica is 4 OCPU / 24 GB"
-            gh issue create -R "$GITHUB_REPOSITORY" --title "Oracle VM biblica is now 4 OCPU / 24 GB" \
-              --body "Resized in place, $(date -u '+%F %T') UTC. The workflow disabled itself."
-            gh workflow disable retry-oracle-a1 -R "$GITHUB_REPOSITORY"; exit 0
+          if [ -z "$OCI_CLI_KEY_CONTENT" ]; then echo "::error::secrets are missing"; exit 1; fi
+          T="$OCI_CLI_TENANCY"; NAME=biblica-24; SIZE='{"ocpus":4,"memoryInGBs":24}'
+          # Prints the state of biblica-24, "none" when Oracle says there is no such VM, or "unknown" when Oracle did not answer.
+          state() {
+            local out
+            out=$(oci --no-retry compute instance list -c "$T" --all --output json 2>/dev/null) || { echo unknown; return; }
+            printf '%s' "$out" | python3 -c '
+          import json, sys
+          try:
+              vms = json.loads(sys.stdin.read())["data"]
+          except Exception:
+              print("unknown"); sys.exit()
+          # biblica always exists, so a list without it is not a real answer
+          if not any(v["display-name"] == "biblica" for v in vms):
+              print("unknown"); sys.exit()
+          mine = [v["lifecycle-state"] for v in vms if v["display-name"] == sys.argv[1] and v["lifecycle-state"] not in ("TERMINATED", "TERMINATING")]
+          print(mine[0] if mine else "none")' "$NAME" || echo unknown
           }
-          state() { oci --no-retry compute instance get --instance-id "$have" --query 'data."lifecycle-state"' --raw-output 2>/dev/null || true; }
-          # Stop everything and leave a visible trace: issue, workflow off, red run.
-          give_up() {
-            gh issue create -R "$GITHUB_REPOSITORY" --title "Oracle VM biblica needs attention after a resize" --body "$1 $(date -u '+%F %T') UTC. The workflow disabled itself."
-            gh workflow disable retry-oracle-a1 -R "$GITHUB_REPOSITORY"; echo "::error::$1"; exit 1
-          }
-          # After an accepted resize. An empty answer from Oracle means "unknown", never "down".
-          # The bot may resize but not start the VM; starting it is done elsewhere (see README).
-          watch_vm() {
-            ok=0; down=0
+          stop() { gh workflow disable retry-oracle-a1 -R "$GITHUB_REPOSITORY"; }
+          # The VM exists: wait until it runs, tell, stop asking.
+          arrived() {
             for _ in $(seq 60); do
-              sleep 15; st=$(state); cur=$(ocpus); echo "state=$st ocpus=$cur"
-              if [ "$st" = RUNNING ] && [ "${cur%.*}" = 4 ]; then ok=$((ok+1)); down=0; [ $ok -ge 8 ] && finish; continue; fi
-              ok=0; if [ "$st" = STOPPED ]; then down=$((down+1)); [ $down -ge 40 ] && break; else [ -n "$st" ] && down=0; fi
+              s=$(state); echo "biblica-24 is $s"
+              if [ "$s" = RUNNING ]; then
+                gh issue create -R "$GITHUB_REPOSITORY" --title "Oracle VM biblica-24 is running (4 OCPU / 24 GB)" \
+                  --body "New VM, $(date -u '+%F %T') UTC. The workflow disabled itself."
+                stop; exit 0
+              fi
+              [ "$s" = none ] && { echo "Oracle took the VM back, asking again"; return; }
+              sleep 15
             done
-            [ $down -ge 40 ] || give_up "The resize was accepted but the VM is $st with $cur OCPU after 15 minutes. Nothing was reverted."
-            echo "VM stayed STOPPED for 10 minutes: going back to $OLD"
-            for _ in $(seq 20); do
-              [ "$(state)" = RUNNING ] && give_up "The VM came back by itself before the size was reverted."
-              oci --no-retry compute instance update --instance-id "$have" --shape-config "$OLD" --force 2>&1 | grep -E '"(code|message)"' || true
-              sleep 30; cur=$(ocpus)
-              [ "${cur%.*}" = 2 ] && give_up "The VM stayed stopped after the resize and is back at 2 OCPU / 12 GB. It still has to be started."
-            done
-            give_up "The VM stayed stopped after the resize and could not be set back to 2 OCPU / 12 GB."
+            gh issue create -R "$GITHUB_REPOSITORY" --title "Oracle VM biblica-24 needs attention" \
+              --body "Created, but it is $s after 15 minutes, $(date -u '+%F %T') UTC. The workflow disabled itself."
+            stop; echo "::error::biblica-24 is $s after 15 minutes"; exit 1
           }
-          cur=$(ocpus); echo "biblica has $cur OCPU, target $TARGET"
-          [ "${cur%.*}" = "4" ] && finish
-          END=$((SECONDS+1500)); n=0
+          for v in SUBNET IMAGE SSH_PUBKEY USER_DATA PRIVATE_IP; do [ -n "${!v:-}" ] || { echo "::error::secret for $v is missing"; exit 1; }; done
+          printf '%s\n' "$SSH_PUBKEY" > key.pub; printf '%s\n' "$USER_DATA" > user-data.yaml
+          END=$((SECONDS+1500)); n=0; blind=0
           while [ $SECONDS -lt $END ]; do
+            s=$(state)
+            case "$s" in
+              none) blind=0 ;;
+              unknown) blind=$((blind+1)); echo "Oracle did not answer, not asking blindly"
+                [ $blind -ge 10 ] && { echo "::error::cannot list the VMs"; exit 1; }; sleep 60; continue ;;
+              *) arrived; continue ;;
+            esac
             n=$((n+1)); echo "== attempt $n $(date -u +%T)"
-            res=$(oci --no-retry compute instance update --instance-id "$have" --shape-config "$TARGET" --force 2>&1 || true)
-            if printf '%s' "$res" | grep -q '"lifecycle-state"'; then
-              echo "resize accepted, watching the VM"; watch_vm
-            fi
+            res=$(oci --no-retry compute instance launch -c "$T" --availability-domain "$AD" \
+              --shape VM.Standard.A1.Flex --shape-config "$SIZE" --image-id "$IMAGE" \
+              --subnet-id "$SUBNET" --private-ip "$PRIVATE_IP" --assign-public-ip true --display-name "$NAME" \
+              --boot-volume-size-in-gbs 100 --ssh-authorized-keys-file key.pub --user-data-file user-data.yaml 2>&1 || true)
+            if printf '%s' "$res" | grep -q '"lifecycle-state"'; then echo "Oracle accepted"; arrived; continue; fi
             msg=$(printf '%s' "$res" | grep -E '"(code|message)"' | tr -s ' ' | tr '\n' ' ')
-            echo "$TARGET: $msg"
+            echo "$SIZE: $msg"
             if printf '%s' "$res" | grep -qE 'Out of host capacity|TooManyRequests'; then sleep 60; continue; fi
+            # An unclear answer may still have created the VM; the next look at the list tells.
+            sleep 20; s=$(state); case "$s" in none|unknown) ;; *) arrived; continue ;; esac
             echo "::error::unexpected error: $msg"; exit 1
           done
           gh workflow run retry-oracle-a1 -R "$GITHUB_REPOSITORY" && echo "loop ended, next run queued"
